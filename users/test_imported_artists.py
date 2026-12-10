@@ -9,6 +9,7 @@ from django.utils.encoding import force_bytes
 from django.utils import timezone
 from django.utils.http import urlsafe_base64_encode
 from datetime import timedelta
+from unittest.mock import patch
 
 from .imported_artists import (
     ImportedArtistAdminForm,
@@ -150,6 +151,65 @@ class ImportedArtistFlowTests(TestCase):
         self.assertTemplateUsed(preview, "users/profile.html")
         self.assertNotContains(preview, "Unclaimed profile")
         self.assertNotContains(preview, "Claim pending")
+
+    def test_failed_email_rolls_back_claim_and_allows_same_link_retry(self):
+        user, location = self.create_imported()
+        token = make_imported_artist_claim_token(user)
+        url = reverse("claim_imported_artist", kwargs={"token": token})
+        data = {
+            "email": "artist@example.com",
+            "password1": "StrongPass!23456",
+            "password2": "StrongPass!23456",
+            "accept_terms": "on",
+        }
+
+        with patch("users.imported_artists.send_verification_email", side_effect=RuntimeError("test email failure")):
+            with self.assertLogs("users.imported_artists", level="ERROR") as captured:
+                response = self.client.post(url, data)
+        self.assertTemplateUsed(response, "users/claim_imported_artist.html")
+        self.assertContains(response, "We could not send the confirmation email.")
+        self.assertTrue(any("stage=email" in entry for entry in captured.output))
+        user.refresh_from_db()
+        user.profile.refresh_from_db()
+        location.refresh_from_db()
+        self.assertEqual(user.email, "")
+        self.assertFalse(user.has_usable_password())
+        self.assertTrue(user.is_active)
+        self.assertFalse(user.profile.is_email_verified)
+        self.assertEqual(location.status, "unclaimed")
+        self.assertEqual(len(mail.outbox), 0)
+
+        response = self.client.post(url, data)
+        self.assertTemplateUsed(response, "users/claim_imported_artist_done.html")
+        user.refresh_from_db()
+        location.refresh_from_db()
+        self.assertEqual(user.email, "artist@example.com")
+        self.assertEqual(location.status, "pending_claim")
+        self.assertEqual(len(mail.outbox), 1)
+
+    def test_database_failure_does_not_attempt_email(self):
+        from django.db import DatabaseError
+
+        user, location = self.create_imported()
+        url = reverse("claim_imported_artist", kwargs={"token": make_imported_artist_claim_token(user)})
+        data = {
+            "email": "artist@example.com",
+            "password1": "StrongPass!23456",
+            "password2": "StrongPass!23456",
+            "accept_terms": "on",
+        }
+        with patch("users.imported_artists.Profile.objects.select_for_update", side_effect=DatabaseError("test database failure")):
+            with patch("users.imported_artists.send_verification_email") as send:
+                with self.assertLogs("users.imported_artists", level="ERROR") as captured:
+                    response = self.client.post(url, data)
+                send.assert_not_called()
+        self.assertTemplateUsed(response, "users/claim_imported_artist.html")
+        self.assertContains(response, "We could not complete your request.")
+        self.assertTrue(any("stage=database" in entry for entry in captured.output))
+        user.refresh_from_db()
+        location.refresh_from_db()
+        self.assertEqual(user.email, "")
+        self.assertEqual(location.status, "unclaimed")
 
     def test_claim_rejects_duplicate_email(self):
         self.create_imported(username="linntatt")
