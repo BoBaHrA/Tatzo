@@ -386,13 +386,17 @@ def claim_imported_artist(request, token):
     if request.method == "POST":
         form = ImportedArtistClaimForm(request.POST, user=user)
         if form.is_valid():
+            stage = "database"
             try:
                 with transaction.atomic():
                     # Lock the account and the same deterministic imported
                     # location selected by get_imported_artist_location().
                     # Duplicate markers are tolerated by the schema, so do
                     # not assume this relation is unique.
-                    locked_user = User.objects.select_for_update().select_related("profile").get(pk=user.pk)
+                    # PostgreSQL cannot lock the nullable side of the reverse
+                    # one-to-one profile OUTER JOIN. Lock each row separately.
+                    locked_user = User.objects.select_for_update().get(pk=user.pk)
+                    locked_user.profile = Profile.objects.select_for_update().get(user_id=locked_user.pk)
                     locked_location = (
                         Location.objects.select_for_update()
                         .filter(
@@ -412,7 +416,12 @@ def claim_imported_artist(request, token):
                     email = form.cleaned_data["email"]
                     if User.objects.filter(email__iexact=email).exclude(pk=locked_user.pk).exists():
                         form.add_error("email", _("An account with this email already exists."))
-                        raise ValidationError("Claim email is no longer available.")
+                        # No writes have occurred; render the field error below.
+                        return render(
+                            request,
+                            "users/claim_imported_artist.html",
+                            {"form": form, "profile_user": user, "imported_location": imported_location},
+                        )
 
                     locked_user.email = email
                     locked_user.set_password(form.cleaned_data["password1"])
@@ -426,20 +435,20 @@ def claim_imported_artist(request, token):
                     locked_location.status = "pending_claim"
                     locked_location.save(update_fields=["status", "updated_at"])
 
-                    user = locked_user
-                    imported_location = locked_location
-                    send_verification_email(request, user)
+                    stage = "email"
+                    send_verification_email(request, locked_user)
+                    stage = "commit"
+                user = locked_user
+                imported_location = locked_location
             except Http404:
                 raise
-            except ValidationError:
-                # The email may have been claimed by another request after
-                # form validation; keep the user's form values and errors.
-                pass
             except Exception:
-                logger.exception("Imported artist claim email failed for user=%s", user.username)
+                logger.exception("Imported artist claim failed at stage=%s for user=%s", stage, user.username)
                 form.add_error(
                     None,
-                    _("We could not send the confirmation email. Please try again later."),
+                    _("We could not send the confirmation email. Please try again later.")
+                    if stage == "email"
+                    else _("We could not complete your request. Please try again later."),
                 )
             else:
                 return render(
