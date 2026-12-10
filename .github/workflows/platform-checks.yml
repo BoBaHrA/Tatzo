@@ -41,6 +41,54 @@ jobs:
       - name: Run backend tests
         run: python manage.py test --verbosity 1
 
+  imported-artist-postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: tatzo
+          POSTGRES_PASSWORD: tatzo-ci
+          POSTGRES_DB: tatzo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U tatzo -d tatzo"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      DEBUG: "True"
+      SECRET_KEY: "tatzo-postgres-ci-only"
+      ALLOWED_HOSTS: "127.0.0.1,localhost,testserver"
+      DATABASE_URL: "postgresql://tatzo:tatzo-ci@127.0.0.1:5432/tatzo"
+      USE_CONSOLE_EMAIL: "True"
+      USE_CLOUDINARY: "False"
+      TATZO_RATE_LIMIT_ENABLED: "False"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Verify PostgreSQL backend
+        run: python manage.py shell -c "from django.db import connection; assert connection.vendor == 'postgresql'"
+
+      - name: Collect static files
+        run: python manage.py collectstatic --noinput
+
+      - name: Test imported artist claim on PostgreSQL
+        run: python manage.py test users.test_imported_artists users.test_imported_artist_duplicate_locations --verbosity 2
+
   mobile:
     runs-on: ubuntu-latest
     timeout-minutes: 20
